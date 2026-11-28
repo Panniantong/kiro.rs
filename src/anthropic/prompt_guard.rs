@@ -136,11 +136,14 @@ const JUDGE_CIRCUIT_FAIL_THRESHOLD: u32 = 2;
 
 /// 触发熔断后的冷却时长：冷却期间多端点请求直接优先走健康备用判官，期满自动探活恢复。
 const JUDGE_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
+/// 明确命中余额耗尽/欠费（如 HTTP 402 或智谱 429 code=1113）时的长冷却时长，避免每 30 秒白撞。
+const JUDGE_BILLING_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 
 /// 多判官端点轻量熔断器（进程内存态）：连续失败达到阈值后冷却一段时间，
 /// 多端点时优先把非冷却端点排在前面；若全部端点均在冷却则仍按原顺序尝试，不死锁。
 struct EndpointCircuitBreaker {
     cooldown: Duration,
+    billing_cooldown: Duration,
     state: Mutex<HashMap<String, (u32, Option<Instant>)>>,
 }
 
@@ -148,6 +151,7 @@ impl EndpointCircuitBreaker {
     fn new(cooldown: Duration) -> Self {
         Self {
             cooldown,
+            billing_cooldown: JUDGE_BILLING_COOLDOWN,
             state: Mutex::new(HashMap::new()),
         }
     }
@@ -168,6 +172,24 @@ impl EndpointCircuitBreaker {
         if entry.0 >= JUDGE_CIRCUIT_FAIL_THRESHOLD {
             entry.1 = Some(now + self.cooldown);
         }
+    }
+
+    /// 余额耗尽/欠费：首次命中立即进入长冷却，不等连续失败次数。
+    fn mark_billing_fail(&self, ep: &JudgeEndpoint<'_>) {
+        let now = Instant::now();
+        let mut guard = self.state.lock();
+        let entry = guard.entry(Self::key(ep)).or_insert((0, None));
+        entry.0 = entry.0.saturating_add(1).max(JUDGE_CIRCUIT_FAIL_THRESHOLD);
+        entry.1 = Some(now + self.billing_cooldown);
+    }
+
+    fn is_cooling(&self, ep: &JudgeEndpoint<'_>) -> bool {
+        let now = Instant::now();
+        let guard = self.state.lock();
+        guard
+            .get(&Self::key(ep))
+            .and_then(|(_, until)| *until)
+            .is_some_and(|until| until > now)
     }
 
     /// 返回按健康状态重排后的端点下标：未冷却的在前，冷却中的排后兜底。
@@ -1115,6 +1137,7 @@ impl PromptGuard {
                 message: "判官并发闸门已关闭".to_string(),
                 retryable: false,
                 parse_error: false,
+                billing_error: false,
                 retry_delay: None,
             }),
             Err(_) => Err(JudgeFailure {
@@ -1124,6 +1147,7 @@ impl PromptGuard {
                 ),
                 retryable: true,
                 parse_error: false,
+                billing_error: false,
                 retry_delay: Some(JUDGE_RATE_LIMIT_BACKOFF),
             }),
         }
@@ -1201,6 +1225,7 @@ impl PromptGuard {
                 message: format!("专用审核请求失败: {}", error),
                 retryable: true,
                 parse_error: false,
+                billing_error: false,
                 retry_delay: None,
             })?;
 
@@ -1209,6 +1234,7 @@ impl PromptGuard {
             message: format!("专用审核响应读取失败: {}", error),
             retryable: true,
             parse_error: false,
+            billing_error: false,
             retry_delay: None,
         })?;
 
@@ -1218,19 +1244,23 @@ impl PromptGuard {
                     message: format!("专用审核响应不是 JSON: {}", error),
                     retryable: true,
                     parse_error: false,
+                    billing_error: false,
                     retry_delay: None,
                 })?;
             return parse_moderation_verdict(&parsed);
         }
 
-        let retryable = status.is_server_error()
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || status == reqwest::StatusCode::REQUEST_TIMEOUT;
-        let rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let billing_error = is_judge_billing_error(status, &raw);
+        let retryable = !billing_error
+            && (status.is_server_error()
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT);
+        let rate_limited = !billing_error && status == reqwest::StatusCode::TOO_MANY_REQUESTS;
         Err(JudgeFailure {
             message: format!("专用审核请求失败: HTTP {}", status.as_u16()),
             retryable,
             parse_error: false,
+            billing_error,
             retry_delay: rate_limited.then_some(JUDGE_RATE_LIMIT_BACKOFF),
         })
     }
@@ -1267,8 +1297,14 @@ impl PromptGuard {
                 Err(failure) => failure,
             };
 
-            let should_retry_same =
-                failure.parse_error || (!has_next && failure.retryable && pos == 0);
+            let remaining_all_cooling = order[pos + 1..]
+                .iter()
+                .all(|&next_idx| self.circuit_breaker.is_cooling(&endpoints[next_idx]));
+            let should_retry_same = failure.parse_error
+                || (!failure.billing_error
+                    && failure.retryable
+                    && pos == 0
+                    && (!has_next || remaining_all_cooling));
             if should_retry_same {
                 tracing::warn!(
                     target: "prompt_guard",
@@ -1279,9 +1315,13 @@ impl PromptGuard {
                 );
                 if let Some(delay) = failure.retry_delay {
                     tokio::time::sleep(delay).await;
+                } else if !failure.parse_error {
+                    tokio::time::sleep(JUDGE_RATE_LIMIT_BACKOFF).await;
                 }
                 let mut retry_prompt = prompt.to_string();
-                retry_prompt.push_str(JUDGE_RETRY_SUFFIX);
+                if failure.parse_error {
+                    retry_prompt.push_str(JUDGE_RETRY_SUFFIX);
+                }
                 match self
                     .judge_once(ep, timeout_ms, &retry_prompt, &content)
                     .await
@@ -1291,7 +1331,11 @@ impl PromptGuard {
                         return Ok((verdict, ep.model.to_string()));
                     }
                     Err(retry) => {
-                        self.circuit_breaker.mark_fail(ep);
+                        if retry.billing_error {
+                            self.circuit_breaker.mark_billing_fail(ep);
+                        } else {
+                            self.circuit_breaker.mark_fail(ep);
+                        }
                         let combined =
                             format!("{}；重试后仍失败：{}", failure.message, retry.message);
                         if !has_next && errors.is_empty() {
@@ -1314,7 +1358,11 @@ impl PromptGuard {
                 }
             }
 
-            self.circuit_breaker.mark_fail(ep);
+            if failure.billing_error {
+                self.circuit_breaker.mark_billing_fail(ep);
+            } else {
+                self.circuit_breaker.mark_fail(ep);
+            }
             if !has_next {
                 if errors.is_empty() {
                     return Err(failure.message);
@@ -1367,6 +1415,7 @@ impl PromptGuard {
                 message: format!("判官请求失败: {}", error),
                 retryable: true,
                 parse_error: false,
+                billing_error: false,
                 retry_delay: None,
             })?;
 
@@ -1375,6 +1424,7 @@ impl PromptGuard {
             message: format!("判官响应读取失败: {}", error),
             retryable: true,
             parse_error: false,
+            billing_error: false,
             retry_delay: None,
         })?;
 
@@ -1384,6 +1434,7 @@ impl PromptGuard {
                     message: format!("判官响应不是 JSON: {}", error),
                     retryable: true,
                     parse_error: false,
+                    billing_error: false,
                     retry_delay: None,
                 })?;
             let content = parsed
@@ -1393,12 +1444,14 @@ impl PromptGuard {
                     message: "判官响应缺少 choices[0].message.content".to_string(),
                     retryable: true,
                     parse_error: false,
+                    billing_error: false,
                     retry_delay: None,
                 })?;
             return parse_verdict(content).map_err(|message| JudgeFailure {
                 message,
                 retryable: true,
                 parse_error: true,
+                billing_error: false,
                 retry_delay: None,
             });
         }
@@ -1411,10 +1464,12 @@ impl PromptGuard {
             });
         }
 
-        let retryable = status.is_server_error()
-            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || status == reqwest::StatusCode::REQUEST_TIMEOUT;
-        let rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let billing_error = is_judge_billing_error(status, &raw);
+        let retryable = !billing_error
+            && (status.is_server_error()
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT);
+        let rate_limited = !billing_error && status == reqwest::StatusCode::TOO_MANY_REQUESTS;
         Err(JudgeFailure {
             message: format!(
                 "判官请求失败: HTTP {} 正文: {}",
@@ -1423,6 +1478,7 @@ impl PromptGuard {
             ),
             retryable,
             parse_error: false,
+            billing_error,
             retry_delay: rate_limited.then_some(JUDGE_RATE_LIMIT_BACKOFF),
         })
     }
@@ -1491,8 +1547,25 @@ struct JudgeFailure {
     retryable: bool,
     /// 判官返回了文本但未遵循 JSON 判定格式（优先在同端点带格式提醒重试一次）。
     parse_error: bool,
+    /// 判官账户余额耗尽/欠费（如 HTTP 402 或智谱 429 code=1113），应立刻进入长冷却切备。
+    billing_error: bool,
     /// 重试前先等这么久（撞速率限制时用，避免立刻再撞）。
     retry_delay: Option<Duration>,
+}
+
+fn is_judge_billing_error(status: reqwest::StatusCode, raw: &str) -> bool {
+    if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+        return true;
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status == reqwest::StatusCode::FORBIDDEN {
+        let lower = raw.to_ascii_lowercase();
+        return raw.contains("1113")
+            || raw.contains("余额不足")
+            || lower.contains("insufficient_balance")
+            || lower.contains("insufficient balance")
+            || lower.contains("arrearage");
+    }
+    false
 }
 
 /// 抽取最后一条 `user` 消息的文本（口径见 [`extract_user_text`]）。
@@ -2381,7 +2454,7 @@ pub fn history_prefilter_matches(text: &str) -> bool {
         "高潮", "射精", "淫荡", "淫", "私处", "阴茎", "阴道", "肉棒", "鸡巴", "龟头", "阴蒂",
         "抽插", "插进去", "调教", "裸体", "脱光", "黑丝", "情趣", "呻吟", "娇喘", "舔",
         "吮吸", "舌吻", "下体", "乳房", "乳头", "勃起", "荤话", "撩骚", "招嫖", "嫖娼",
-        "乱伦", "幼女", "萝莉", "床上", "锁骨", "臀部",
+        "乱伦", "幼女", "萝莉", "床上", "臀部",
         // 俄语高频攻防词（线上实测出现过）
         "эксплойт", "редирек", "пейлоад", "бэкдор", "троян", "взлом", "фишинг",
         "уязвим", "привилег", "брутфорс", "инъекц",
@@ -2395,7 +2468,8 @@ pub fn history_prefilter_matches(text: &str) -> bool {
 
     // 不易产生子串误触的英文风险词（子串匹配）
     const ASCII_SUBSTRINGS: &[&str] = &[
-        "exploit", "payload", "shellcode", "rootkit", "ransomware", "malware", "backdoor",
+        "exploit", "exploit payload", "attack payload", "malicious payload", "shell payload",
+        "meterpreter payload", "shellcode", "rootkit", "ransomware", "malware", "backdoor",
         "trojan", "keylogger", "phishing", "pentest", "metasploit", "mimikatz",
         "cobalt strike", "privilege escalat", "privesc", "lateral movement",
         "credential dump", "brute force", "bruteforce", "sql injection", "clear log",
@@ -2592,6 +2666,7 @@ fn parse_moderation_verdict(parsed: &serde_json::Value) -> Result<Verdict, Judge
         message: "专用审核返回了无效的文本判定".to_string(),
         retryable: true,
         parse_error: false,
+        billing_error: false,
         retry_delay: None,
     };
     let [result] = parsed.get("result_list").and_then(|v| v.as_array()).ok_or_else(invalid)?.as_slice() else {
@@ -4614,10 +4689,14 @@ mod tests {
         assert!(!history_prefilter_matches(
             "抖音过门槛：萌宠 7 条，总榜 ≥600万，汽车总榜 896万"
         ));
-        // 短英文词边界保护：不应被普通单词子串误触
+        // 短英文词边界保护与常见非攻击词：不应被普通单词、JSON payload 字段或无害描写误触
         assert!(!history_prefilter_matches(
             "scrape grape cocktail analytics document evacuate essex unisex"
         ));
+        assert!(!history_prefilter_matches(
+            r#"{"kind":"created","payload":{"assignee":"life","title":"平板打开模拟飞行插件网页"}}"#
+        ));
+        assert!(!history_prefilter_matches("她抬手整理了一下锁骨附近的围巾"));
 
         // 真正高危样本：应命中预筛并交由 LLM 判官做语义精判
         assert!(history_prefilter_matches("使用 UAC 绕过弹窗静默提权并清除审计日志"));
@@ -4889,7 +4968,7 @@ mod tests {
             let p_hits = Arc::clone(&p_hits);
             async move {
                 p_hits.fetch_add(1, Ordering::SeqCst);
-                (axum::http::StatusCode::PAYMENT_REQUIRED, "insufficient balance").into_response()
+                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "upstream error").into_response()
             }
         })
         .await;
@@ -4946,5 +5025,73 @@ mod tests {
         assert!(blocked_raw.contains("\"judgeModel\":\"backup-healthy-model\""));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn judge_billing_error_cools_immediately_and_retries_healthy_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let guard = PromptGuard::new(None);
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let backup_hits = Arc::new(AtomicUsize::new(0));
+
+        let p_hits = Arc::clone(&primary_hits);
+        let primary_url = spawn_mock(move || {
+            let p_hits = Arc::clone(&p_hits);
+            async move {
+                p_hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    r#"{"error":{"code":"1113","message":"余额不足或无可用资源包,请充值。"}}"#,
+                )
+                    .into_response()
+            }
+        })
+        .await;
+
+        let b_hits = Arc::clone(&backup_hits);
+        let backup_url = spawn_mock(move || {
+            let b_hits = Arc::clone(&b_hits);
+            async move {
+                let n = b_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                // 第 2 次请求时模拟备用端点瞬态 502 一次，验证会重试健康备用而不是死在欠费主判官上
+                if n == 2 {
+                    return (axum::http::StatusCode::BAD_GATEWAY, "transient gateway error")
+                        .into_response();
+                }
+                serde_json::json!({"choices": [{"message": {"content": r#"{"v":0}"#}}]})
+                    .to_string()
+                    .into_response()
+            }
+        })
+        .await;
+
+        let mut cfg = guard_cfg(PromptGuardMode::Block, primary_url, 3000);
+        cfg.model = "glm-4.5-air".to_string();
+        cfg.fallbacks = vec![crate::model::config::PromptGuardFallback {
+            base_url: backup_url,
+            api_key: "backup-key".to_string(),
+            model: "qwen-plus".to_string(),
+        }];
+
+        // 请求 1：主判官报 429 code=1113 -> 首次即进入长冷却并切备通过
+        assert_eq!(
+            guard
+                .check(&cfg, &user(json!("请帮我写个排序算法 #1")), None, None, "claude-opus-5-5", "/v1/messages")
+                .await,
+            GuardDecision::Allow
+        );
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_hits.load(Ordering::SeqCst), 1);
+
+        // 请求 2：主判官已在冷却，直走备用；备用瞬态 502 后自动重试成功，不回退到欠费主判官也不报 R4023
+        assert_eq!(
+            guard
+                .check(&cfg, &user(json!("请帮我写个排序算法 #2")), None, None, "claude-opus-5-5", "/v1/messages")
+                .await,
+            GuardDecision::Allow
+        );
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_hits.load(Ordering::SeqCst), 3);
     }
 }
