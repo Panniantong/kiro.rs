@@ -49,7 +49,7 @@ use super::websearch;
 const MAX_ACCEPTED_INPUT_TOKENS: u64 = 1_000_000;
 
 /// 本地审核关口拦下的请求（判官判违规）。对外不说原因，`ref` 编号供我们自己识别：
-/// 与 Kiro 上游拒绝（`api_error` + `Upstream refused request`）区分开。
+/// 与 Kiro 上游拒绝（`Upstream refused request (CONTENT_FILTERED)`）用文案和编号区分开。
 /// 文案避开 New API 自动停渠道关键词，保持 400 `invalid_request_error`。
 const LOCAL_GUARD_BLOCK_MESSAGE: &str =
     "Your request could not be processed. Please modify your input and try again. (ref: R4021)";
@@ -827,8 +827,17 @@ fn create_ping_sse() -> Bytes {
     Bytes::from("event: ping\ndata: {\"type\": \"ping\"}\n\n")
 }
 
+/// Kiro 上游明确拒单：同一段对话原样重发只会再被拒（还会多烧一个号），
+/// 所以用不可重试的 `invalid_request_error` 原样报给客户，
+/// 不能用 `api_error`——中间层和 New API 会把它当成服务端故障自动重发。
+const UPSTREAM_REFUSAL_ERROR_TYPE: &str = "invalid_request_error";
+
+fn upstream_refusal_message(message: &str) -> String {
+    format!("Upstream refused request (CONTENT_FILTERED): {}", message)
+}
+
 fn create_upstream_refusal_sse(message: &str) -> Bytes {
-    let data = json!({"type":"error", "error":{"type":"api_error", "message":format!("Upstream refused request (CONTENT_FILTERED): {}", message)}});
+    let data = json!({"type":"error", "error":{"type":UPSTREAM_REFUSAL_ERROR_TYPE, "message":upstream_refusal_message(message)}});
     Bytes::from(format!("event: error\ndata: {}\n\n", data))
 }
 
@@ -1447,7 +1456,7 @@ async fn handle_non_stream_request(
                     if let Some(message) = event.refusal_message() {
                         attempt.report_refusal(message);
                         return (StatusCode::BAD_REQUEST, Json(ErrorResponse::new(
-                            "api_error", format!("Upstream refused request (CONTENT_FILTERED): {}", message)
+                            UPSTREAM_REFUSAL_ERROR_TYPE, upstream_refusal_message(message)
                         ))).into_response();
                     }
                     match event {
@@ -2690,6 +2699,9 @@ mod tests {
             let text=String::from_utf8(bytes.to_vec()).unwrap();
             assert!(text.contains(MESSAGE),"mode {mode}: {text}");
             assert!(text.contains("CONTENT_FILTERED"));
+            // 上游拒单必须是不可重试的类型，中间层和 New API 才不会自动重发
+            assert!(text.contains(r#""type":"invalid_request_error""#),"mode {mode}: {text}");
+            assert!(!text.contains("api_error"),"mode {mode}: {text}");
             assert!(!text.contains("message_stop"));
             assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),1);
             let snapshot=manager.snapshot();let entry=&snapshot.entries[0];
