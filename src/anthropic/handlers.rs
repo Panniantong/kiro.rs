@@ -827,17 +827,27 @@ fn create_ping_sse() -> Bytes {
     Bytes::from("event: ping\ndata: {\"type\": \"ping\"}\n\n")
 }
 
-/// Kiro 上游明确拒单：同一段对话原样重发只会再被拒（还会多烧一个号），
-/// 所以用不可重试的 `invalid_request_error` 原样报给客户，
-/// 不能用 `api_error`——中间层和 New API 会把它当成服务端故障自动重发。
-const UPSTREAM_REFUSAL_ERROR_TYPE: &str = "invalid_request_error";
+/// 上游拒单回给下游的错误类型。
+///
+/// 「这段对话不能继续」：同一段对话原样重发只会再被拒（还会多烧一个号），
+/// 用不可重试的 `invalid_request_error` 原样报给客户——中间层和 New API 见到
+/// `api_error` 会当成服务端故障自动重发。
+/// 「这个号的这个模型暂时受限」等其它拒单是账号层面的，换号重发能成功，
+/// 保持 `api_error` 让下游照旧重试。
+fn upstream_refusal_error_type(message: &str) -> &'static str {
+    if super::refusal_memory::is_conversation_refusal(message) {
+        "invalid_request_error"
+    } else {
+        "api_error"
+    }
+}
 
 fn upstream_refusal_message(message: &str) -> String {
     format!("Upstream refused request (CONTENT_FILTERED): {}", message)
 }
 
 fn create_upstream_refusal_sse(message: &str) -> Bytes {
-    let data = json!({"type":"error", "error":{"type":UPSTREAM_REFUSAL_ERROR_TYPE, "message":upstream_refusal_message(message)}});
+    let data = json!({"type":"error", "error":{"type":upstream_refusal_error_type(message), "message":upstream_refusal_message(message)}});
     Bytes::from(format!("event: error\ndata: {}\n\n", data))
 }
 
@@ -1456,7 +1466,7 @@ async fn handle_non_stream_request(
                     if let Some(message) = event.refusal_message() {
                         attempt.report_refusal(message);
                         return (StatusCode::BAD_REQUEST, Json(ErrorResponse::new(
-                            UPSTREAM_REFUSAL_ERROR_TYPE, upstream_refusal_message(message)
+                            upstream_refusal_error_type(message), upstream_refusal_message(message)
                         ))).into_response();
                     }
                     match event {
@@ -2699,14 +2709,26 @@ mod tests {
             let text=String::from_utf8(bytes.to_vec()).unwrap();
             assert!(text.contains(MESSAGE),"mode {mode}: {text}");
             assert!(text.contains("CONTENT_FILTERED"));
-            // 上游拒单必须是不可重试的类型，中间层和 New API 才不会自动重发
-            assert!(text.contains(r#""type":"invalid_request_error""#),"mode {mode}: {text}");
-            assert!(!text.contains("api_error"),"mode {mode}: {text}");
+            // 账号受限是号的问题，换号能成：保持可重试的 api_error
+            assert!(text.contains(r#""type":"api_error""#),"mode {mode}: {text}");
+            assert!(!text.contains("invalid_request_error"),"mode {mode}: {text}");
             assert!(!text.contains("message_stop"));
             assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),1);
             let snapshot=manager.snapshot();let entry=&snapshot.entries[0];
             assert_eq!(entry.success_count,0);assert_eq!(entry.failure_count,0);
             assert_eq!(entry.in_flight_requests,0);assert!(!entry.disabled);
+        }
+    }
+
+    #[test]
+    fn only_conversation_refusals_are_reported_as_non_retryable() {
+        let conversation = "The selected model cannot continue this conversation. Please select a different model, or start a new conversation, or rewind the current conversation to an earlier point and try a different approach.";
+        let restricted = "Your access to this model has been temporarily restricted due to excessive content refusals.";
+        for (message, want) in [(conversation, "invalid_request_error"), (restricted, "api_error")] {
+            let sse = String::from_utf8(create_upstream_refusal_sse(message).to_vec()).unwrap();
+            let data: serde_json::Value = serde_json::from_str(sse.trim_end().split("data: ").nth(1).unwrap()).unwrap();
+            assert_eq!(data["error"]["type"], want, "{message}");
+            assert!(data["error"]["message"].as_str().unwrap().contains(message));
         }
     }
 
